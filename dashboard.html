@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wall Connector Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1117; --surface: #1a1d27; --border: #2a2d3e;
+    --text: #e2e8f0; --muted: #8892a4; --accent: #e31937;
+    --green: #22c55e; --yellow: #eab308; --red: #ef4444;
+    --off-peak: #22c55e; --partial: #eab308; --peak: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 14px; }
+  header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px 24px; display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 18px; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+  .controls { display: flex; gap: 12px; align-items: center; margin-bottom: 24px; flex-wrap: wrap; }
+  .controls label { color: var(--muted); font-size: 12px; }
+  select, button { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 12px; font-size: 13px; cursor: pointer; }
+  button.active, button:hover { border-color: var(--accent); color: var(--accent); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 16px; margin-bottom: 24px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+  .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; margin-bottom: 6px; }
+  .card .value { font-size: 26px; font-weight: 700; }
+  .card .sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; }
+  @media(max-width: 700px) { .grid2 { grid-template-columns: 1fr; } }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; }
+  .panel h2 { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .4px; padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: rgba(255,255,255,.03); }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .pill.off-peak { background: rgba(34,197,94,.15); color: var(--green); }
+  .pill.peak     { background: rgba(239,68,68,.15);  color: var(--red); }
+  .pill.partial  { background: rgba(234,179,8,.15);  color: var(--yellow); }
+  .chart-wrap { position: relative; height: 220px; }
+  .full-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 24px; }
+  .full-panel h2 { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; margin-bottom: 16px; }
+  .tou-bar { display: flex; gap: 4px; align-items: center; font-size: 11px; }
+  .tou-seg { height: 8px; border-radius: 4px; }
+  .num { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+  <h1>Wall Connector</h1>
+  <span class="sub" id="updated"></span>
+</header>
+<div class="container">
+  <div class="controls">
+    <label>View</label>
+    <button id="btn-month" class="active" onclick="setMode('month')">Monthly</button>
+    <button id="btn-alltime" onclick="setMode('alltime')">All Time</button>
+    <select id="month-picker" onchange="render()"></select>
+    <div style="width:1px;background:var(--border);height:28px;margin:0 4px"></div>
+    <label>Vehicle</label>
+    <select id="vehicle-picker" onchange="render()"></select>
+  </div>
+  <div class="cards" id="cards"></div>
+  <div class="grid2">
+    <div class="panel">
+      <h2 id="vehicle-panel-title">By Vehicle</h2>
+      <table id="vehicle-table"><thead><tr>
+        <th>Vehicle</th><th>Sessions</th><th>kWh</th><th>Off-peak</th><th>Est. Cost</th>
+      </tr></thead><tbody id="vehicle-body"></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Time-of-Use Split</h2>
+      <div class="chart-wrap"><canvas id="tou-chart"></canvas></div>
+    </div>
+  </div>
+  <div class="full-panel">
+    <h2>Monthly Trend</h2>
+    <div class="chart-wrap"><canvas id="trend-chart"></canvas></div>
+  </div>
+  <div class="full-panel">
+    <h2>Sessions</h2>
+    <table><thead><tr>
+      <th>#</th><th>Start</th><th>End</th><th>Duration</th><th>Vehicle</th>
+      <th>kWh</th><th>Peak</th><th>Partial</th><th>Off-peak</th><th>Max kW</th><th>Cost</th>
+    </tr></thead><tbody id="session-body"></tbody></table>
+  </div>
+</div>
+<script>
+const ALL = __SESSIONS_JSON__;
+let mode = 'month';
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+let touChart, trendChart;
+
+function months() {
+  const s = new Set(ALL.map(s => s.month));
+  return [...s].sort().reverse();
+}
+
+function populatePicker() {
+  const sel = document.getElementById('month-picker');
+  sel.innerHTML = '';
+  months().forEach(m => {
+    const o = document.createElement('option');
+    o.value = m;
+    const [y, mo] = m.split('-');
+    o.text = new Date(y, mo - 1).toLocaleString('default', {month:'long', year:'numeric'});
+    sel.appendChild(o);
+  });
+}
+
+function populateVehiclePicker() {
+  const sel = document.getElementById('vehicle-picker');
+  const current = sel.value;
+  sel.innerHTML = '<option value="">All Vehicles</option>';
+  const vehicles = [...new Set(ALL.map(s => s.vehicle))].sort();
+  vehicles.forEach(v => {
+    const o = document.createElement('option');
+    o.value = v;
+    o.text = v;
+    if (v === current) o.selected = true;
+    sel.appendChild(o);
+  });
+}
+
+function selectedVehicle() {
+  return document.getElementById('vehicle-picker').value;
+}
+
+function setMode(m) {
+  mode = m;
+  document.getElementById('btn-month').classList.toggle('active', m === 'month');
+  document.getElementById('btn-alltime').classList.toggle('active', m === 'alltime');
+  document.getElementById('month-picker').style.display = m === 'month' ? '' : 'none';
+  render();
+}
+
+function filtered() {
+  let data = mode === 'alltime' ? ALL : ALL.filter(s => s.month === document.getElementById('month-picker').value);
+  const v = selectedVehicle();
+  if (v) data = data.filter(s => s.vehicle === v);
+  return data;
+}
+
+function fmt_dur(min) {
+  if (min == null) return '—';
+  if (min < 60) return min + 'm';
+  return Math.floor(min/60) + 'h ' + (min%60) + 'm';
+}
+
+function pct(a, total) { return total ? Math.round(a/total*100) : 0; }
+
+function render() {
+  const data = filtered();
+  const totalWh  = data.reduce((s,r) => s + r.total_wh, 0);
+  const totalCost = data.reduce((s,r) => s + r.cost_usd, 0);
+  const offPeakWh = data.reduce((s,r) => s + r.wh_off_peak, 0);
+  const partialWh = data.reduce((s,r) => s + r.wh_partial_peak, 0);
+  const peakWh    = data.reduce((s,r) => s + r.wh_peak, 0);
+  const avgDur    = data.filter(r=>r.duration_min).reduce((s,r,_,a)=>s+r.duration_min/a.length,0);
+
+  // Cards
+  document.getElementById('cards').innerHTML = `
+    <div class="card"><div class="label">Sessions</div><div class="value">${data.length}</div></div>
+    <div class="card"><div class="label">Total kWh</div><div class="value">${(totalWh/1000).toFixed(1)}</div></div>
+    <div class="card"><div class="label">Est. Cost</div><div class="value">$${totalCost.toFixed(2)}</div></div>
+    <div class="card"><div class="label">Off-peak %</div><div class="value num">${pct(offPeakWh,totalWh)}%</div><div class="sub">of total kWh</div></div>
+    <div class="card"><div class="label">Avg Duration</div><div class="value">${fmt_dur(Math.round(avgDur))}</div></div>
+  `;
+
+  // Vehicle table — summary when "All Vehicles", detail rows when one selected
+  const vtable = document.getElementById('vehicle-table');
+  const vbody  = document.getElementById('vehicle-body');
+  const vsel   = selectedVehicle();
+  if (!vsel) {
+    vtable.querySelector('thead').innerHTML = '<tr><th>Vehicle</th><th>Sessions</th><th>kWh</th><th>Off-peak</th><th>Est. Cost</th></tr>';
+    const vmap = {};
+    data.forEach(r => {
+      if (!vmap[r.vehicle]) vmap[r.vehicle] = {sessions:0,wh:0,off:0,cost:0};
+      vmap[r.vehicle].sessions++;
+      vmap[r.vehicle].wh   += r.total_wh;
+      vmap[r.vehicle].off  += r.wh_off_peak;
+      vmap[r.vehicle].cost += r.cost_usd;
+    });
+    vbody.innerHTML = Object.entries(vmap)
+      .sort((a,b) => b[1].wh - a[1].wh)
+      .map(([v,d]) => `<tr>
+        <td>${esc(v)}</td>
+        <td class="num">${d.sessions}</td>
+        <td class="num">${(d.wh/1000).toFixed(2)}</td>
+        <td class="num">${pct(d.off,d.wh)}%</td>
+        <td class="num">$${d.cost.toFixed(2)}</td>
+      </tr>`).join('');
+  } else {
+    vtable.querySelector('thead').innerHTML = '<tr><th>#</th><th>Start</th><th>End</th><th>Duration</th><th>kWh</th><th>Off-peak</th><th>Partial</th><th>Peak</th><th>Max kW</th><th>Cost</th></tr>';
+    vbody.innerHTML = data.map(r => `<tr>
+      <td class="num">${r.id}</td>
+      <td>${r.start_local}</td>
+      <td>${r.end_local}</td>
+      <td class="num">${fmt_dur(r.duration_min)}</td>
+      <td class="num">${(r.total_wh/1000).toFixed(3)}</td>
+      <td class="num">${(r.wh_off_peak/1000).toFixed(3)}</td>
+      <td class="num">${(r.wh_partial_peak/1000).toFixed(3)}</td>
+      <td class="num">${(r.wh_peak/1000).toFixed(3)}</td>
+      <td class="num">${r.max_kw}</td>
+      <td class="num">$${r.cost_usd.toFixed(2)}</td>
+    </tr>`).join('');
+  }
+
+  // TOU chart
+  if (touChart) touChart.destroy();
+  touChart = new Chart(document.getElementById('tou-chart'), {
+    type: 'doughnut',
+    data: {
+      labels: ['Off-peak', 'Partial-peak', 'Peak'],
+      datasets: [{
+        data: [(offPeakWh/1000).toFixed(2), (partialWh/1000).toFixed(2), (peakWh/1000).toFixed(2)],
+        backgroundColor: ['rgba(34,197,94,.8)','rgba(234,179,8,.8)','rgba(239,68,68,.8)'],
+        borderWidth: 0,
+      }]
+    },
+    options: {
+      plugins: {
+        legend: { labels: { color: '#8892a4', font: {size:12} } },
+        tooltip: { callbacks: { label: c => ` ${c.label}: ${c.raw} kWh` } }
+      },
+      cutout: '65%',
+    }
+  });
+
+  // Monthly trend
+  const mdata = {};
+  ALL.forEach(r => {
+    if (!mdata[r.month]) mdata[r.month] = {off:0,partial:0,peak:0};
+    mdata[r.month].off     += r.wh_off_peak;
+    mdata[r.month].partial += r.wh_partial_peak;
+    mdata[r.month].peak    += r.wh_peak;
+  });
+  const mkeys = Object.keys(mdata).sort();
+  const mlabels = mkeys.map(m => { const [y,mo]=m.split('-'); return new Date(y,mo-1).toLocaleString('default',{month:'short',year:'numeric'}); });
+  if (trendChart) trendChart.destroy();
+  trendChart = new Chart(document.getElementById('trend-chart'), {
+    type: 'bar',
+    data: {
+      labels: mlabels,
+      datasets: [
+        { label:'Off-peak',    data: mkeys.map(m=>(mdata[m].off/1000).toFixed(2)),     backgroundColor:'rgba(34,197,94,.7)',  stack:'tou' },
+        { label:'Partial-peak',data: mkeys.map(m=>(mdata[m].partial/1000).toFixed(2)), backgroundColor:'rgba(234,179,8,.7)',  stack:'tou' },
+        { label:'Peak',        data: mkeys.map(m=>(mdata[m].peak/1000).toFixed(2)),    backgroundColor:'rgba(239,68,68,.7)',  stack:'tou' },
+      ]
+    },
+    options: {
+      scales: {
+        x: { stacked:true, ticks:{color:'#8892a4'}, grid:{color:'rgba(255,255,255,.05)'} },
+        y: { stacked:true, ticks:{color:'#8892a4',callback:v=>v+' kWh'}, grid:{color:'rgba(255,255,255,.05)'} }
+      },
+      plugins: { legend: { labels: { color:'#8892a4', font:{size:12} } } },
+      responsive: true, maintainAspectRatio: false,
+    }
+  });
+
+  // Session table
+  const domPeak = p => {
+    if (p.wh_peak > p.wh_off_peak && p.wh_peak > p.wh_partial_peak) return '<span class="pill peak">Peak</span>';
+    if (p.wh_partial_peak > p.wh_off_peak) return '<span class="pill partial">Partial</span>';
+    return '<span class="pill off-peak">Off-peak</span>';
+  };
+  document.getElementById('session-body').innerHTML = data.map(r => `<tr>
+    <td class="num muted">${r.id}</td>
+    <td>${r.start_local}</td>
+    <td>${r.end_local}</td>
+    <td class="num">${fmt_dur(r.duration_min)}</td>
+    <td>${esc(r.vehicle)}</td>
+    <td class="num">${(r.total_wh/1000).toFixed(3)}</td>
+    <td class="num">${(r.wh_peak/1000).toFixed(3)}</td>
+    <td class="num">${(r.wh_partial_peak/1000).toFixed(3)}</td>
+    <td class="num">${(r.wh_off_peak/1000).toFixed(3)}</td>
+    <td class="num">${r.max_kw}</td>
+    <td class="num">$${r.cost_usd.toFixed(2)}</td>
+  </tr>`).join('');
+
+  // Update vehicle panel title
+  document.getElementById('vehicle-panel-title').textContent = vsel ? `${vsel} — Sessions` : 'By Vehicle';
+
+  document.getElementById('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+}
+
+populatePicker();
+populateVehiclePicker();
+setMode('month');
+</script>
+</body>
+</html>

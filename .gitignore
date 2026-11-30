@@ -1,0 +1,10 @@
+# Allowlist: only these files are ever published. Everything else in this
+# folder (database, logs, settings.json, Tesla keys and tokens) stays local.
+*
+!.gitignore
+!README.md
+!LICENSE
+!twc_meter.py
+!dashboard.html
+!install_twc_meter.sh
+!settings.example.json
