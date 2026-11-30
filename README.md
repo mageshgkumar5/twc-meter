@@ -1,8 +1,8 @@
-# twc-meter: per-car charging meter for the Tesla Wall Connector
+#Metering your power consumption on your Tesla Wall Connector#
 
 Track how much energy **each vehicle** draws from a Tesla Gen 3 (or Universal)
 Wall Connector, split by time-of-use period, with an estimated cost per session.
-One Python file and one HTML file, Python standard library only, running on an
+The program will help meter the energy consumed by your Tesla wall Charger and apply your power rate plan to calculate the consumption per session.  One Python file and one HTML file, Python standard library only, running on an
 always-on Mac at home. No Docker, no database server, no cloud service.
 
 ## The idea
