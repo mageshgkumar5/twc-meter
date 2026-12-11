@@ -224,7 +224,10 @@ CREATE TABLE IF NOT EXISTS samples (
     session_wh        REAL,
     current_a         REAL,
     grid_v            REAL,
-    power_w           REAL
+    power_w           REAL,
+    prox_v            REAL,      -- plug proximity voltage; an adapter changes it
+    pilot_high_v      REAL,
+    pilot_low_v       REAL
 );
 CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts_utc);
 
@@ -253,6 +256,10 @@ def open_db():
     db = sqlite3.connect(os.path.join(DATA_DIR, "twc_meter.db"))
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    have = {r["name"] for r in db.execute("PRAGMA table_info(samples)")}
+    for col in ("prox_v", "pilot_high_v", "pilot_low_v"):
+        if col not in have:
+            db.execute(f"ALTER TABLE samples ADD COLUMN {col} REAL")
     return db
 
 
@@ -368,9 +375,12 @@ def run():
 
         if sid is not None or time.monotonic() - last_idle_store >= IDLE_SAMPLE_EVERY:
             db.execute(
-                "INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO samples (ts_utc, vehicle_connected, charging, evse_state, "
+                "session_s, session_wh, current_a, grid_v, power_w, prox_v, pilot_high_v, "
+                "pilot_low_v) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (iso(now), int(connected), int(charging), v.get("evse_state"), ss, swh,
-                 num(v.get("vehicle_current_a")), num(v.get("grid_v")), power_w),
+                 num(v.get("vehicle_current_a")), num(v.get("grid_v")), power_w,
+                 num(v.get("prox_v")), num(v.get("pilot_high_v")), num(v.get("pilot_low_v"))),
             )
             if sid is None:
                 last_idle_store = time.monotonic()
