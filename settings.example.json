@@ -3,5 +3,10 @@
   "poll_seconds": 30,
   "timezone": "America/Los_Angeles",
   "other_ev_label": "EV",
-  "tesla_app_domain": ""
+  "tesla_app_domain": "",
+  "cars": [
+    {"name": "Model Y", "steady_a": 39.55},
+    {"name": "Chevy Bolt", "steady_a": 40.0}
+  ],
+  "steady_tolerance_a": 0.25
 }

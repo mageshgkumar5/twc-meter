@@ -7,8 +7,9 @@ What it does
   * Polls the Wall Connector's local HTTP API.
   * Records every plug-in session to SQLite and sessions.csv: start/end, kWh,
     energy split by time-of-use period, estimated cost, max power.
-  * Optionally names the car on each session using the official Tesla Fleet
-    API. A session no Tesla on your account claims gets OTHER_EV_LABEL.
+  * Names the car on each session: a Tesla on your account through the official
+    Fleet API (optional), any other car by its steady charging current (see
+    CARS). A car neither recognizes gets OTHER_EV_LABEL.
   * Serves a dashboard on your home network.
 
 Commands
@@ -18,6 +19,9 @@ Commands
   python3 twc_meter.py serve               dashboard at http://localhost:4080/
   python3 twc_meter.py auth                set up Tesla Fleet API credentials (optional)
   python3 twc_meter.py export              rewrite sessions.csv from the database
+  python3 twc_meter.py relabel [--apply]   re-identify the car on past sessions (dry run by default)
+  python3 twc_meter.py split [--apply]     split old sessions where one car replaced another
+                                           between two polls (dry run by default)
 
   Settings come from settings.json in the data folder (see settings.example.json)
   or TWC_* environment variables. Add --host <ip> before the command to override
@@ -70,6 +74,14 @@ POLL_SECONDS = float(setting("poll_seconds", 30))
 LOCAL_TZ = ZoneInfo(setting("timezone", "America/Los_Angeles"))
 # Label for sessions no Tesla on your account was charging during (another EV).
 OTHER_EV_LABEL = setting("other_ev_label", "EV")
+# Cars recognized by their steady charging current, e.g.
+#   [{"name": "Chevy Bolt", "steady_a": 40.0}, {"name": "Model Y", "steady_a": 39.55}]
+# Each car's onboard charger settles at its own current (a few tenths of an amp
+# apart) whenever the charger offers more than the car takes. Measure yours with
+# 'python3 twc_meter.py relabel'. A Tesla on your account confirmed by the Fleet
+# API always wins over this.
+CARS = _SETTINGS.get("cars", [])
+STEADY_TOLERANCE_A = float(setting("steady_tolerance_a", 0.25))
 # Domain registered with your Tesla developer app (only needed for 'auth').
 TESLA_APP_DOMAIN = setting("tesla_app_domain", "")
 
@@ -246,7 +258,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_ts_utc        TEXT,     -- poller bookkeeping, so a restart resumes cleanly
     last_session_wh    REAL,
     vehicle            TEXT,
-    notes              TEXT
+    notes              TEXT,
+    api_vehicle        TEXT,     -- Tesla the Fleet API saw charging here at matching current
+    api_excluded       TEXT      -- '|'-joined Teslas the Fleet API showed were not charging here
 );
 """
 
@@ -260,6 +274,10 @@ def open_db():
     for col in ("prox_v", "pilot_high_v", "pilot_low_v"):
         if col not in have:
             db.execute(f"ALTER TABLE samples ADD COLUMN {col} REAL")
+    have = {r["name"] for r in db.execute("PRAGMA table_info(sessions)")}
+    for col in ("api_vehicle", "api_excluded"):
+        if col not in have:
+            db.execute(f"ALTER TABLE sessions ADD COLUMN {col} TEXT")
     return db
 
 
@@ -277,8 +295,95 @@ def add_energy(db, sid, t0, t1, wh):
 
 
 # ----------------------------------------------------------------------------
+# Car identification
+# ----------------------------------------------------------------------------
+
+SWAP_DROP_S = 60    # session timer falling by more than this while connected = a different car
+
+
+def is_swap(prev, cur):
+    """True if the charger started a new session between two connected polls:
+    one car unplugged and another plugged in between polls. A charger reboot
+    also resets the timer, so a falling uptime rules that out."""
+    if not (prev and prev.get("connected") and cur.get("connected")):
+        return False
+    if prev.get("ss") is None or cur.get("ss") is None:
+        return False
+    if prev.get("uptime") is not None and cur.get("uptime") is not None \
+            and cur["uptime"] < prev["uptime"]:
+        return False
+    return cur["ss"] < prev["ss"] - SWAP_DROP_S
+
+
+def steady_current(samples):
+    """The current a car settles at while charging (median of the top 2 A band),
+    or None if it charged for under about three minutes."""
+    amps = [s["current_a"] for s in samples
+            if s["charging"] and s["current_a"] is not None and s["current_a"] > 5]
+    if len(amps) < 6:
+        return None
+    top = max(amps)
+    band = sorted(a for a in amps if a >= top - 2)
+    mid = len(band) // 2
+    return band[mid] if len(band) % 2 else (band[mid - 1] + band[mid]) / 2
+
+
+def identify(row, samples):
+    """(label, how) for a finished session."""
+    amps = steady_current(samples)
+    if row["api_vehicle"]:
+        # Trust the API, unless the current clearly belongs to a different known car.
+        other = match_car(amps, {row["api_vehicle"]}) if amps is not None else None
+        mine = [c for c in CARS if c.get("name") == row["api_vehicle"]]
+        if other and mine and abs(amps - float(mine[0]["steady_a"])) > STEADY_TOLERANCE_A:
+            return other, (f"steady current {amps:.2f} A; Fleet API named "
+                           f"{row['api_vehicle']}, which charges at {mine[0]['steady_a']} A")
+        return row["api_vehicle"], "Tesla Fleet API"
+    if session_wh(row) < 50:
+        return "(no charge)", None
+    if amps is None:
+        return OTHER_EV_LABEL, "charged too briefly to recognize"
+    excluded = set((row["api_excluded"] or "").split("|")) - {""}
+    name = match_car(amps, excluded)
+    if name:
+        return name, f"steady current {amps:.2f} A"
+    return OTHER_EV_LABEL, f"unrecognized steady current {amps:.2f} A"
+
+
+def match_car(amps, excluded=()):
+    """Name of the CARS entry whose steady current is within tolerance, or None."""
+    best = None
+    for car in CARS:
+        if car.get("name") in excluded or num(car.get("steady_a")) is None:
+            continue
+        d = abs(amps - float(car["steady_a"]))
+        if best is None or d < best[0]:
+            best = (d, car["name"])
+    return best[1] if best and best[0] <= STEADY_TOLERANCE_A else None
+
+
+def session_samples(db, row, end=None):
+    return db.execute(
+        "SELECT * FROM samples WHERE ts_utc >= ? AND ts_utc <= ? ORDER BY ts_utc",
+        (row["start_utc"], end or row["end_utc"] or iso(utcnow()))).fetchall()
+
+
+def label_session(db, sid):
+    row = db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+    label, how = identify(row, session_samples(db, row))
+    note = f"car: {how}" if how else None
+    db.execute("UPDATE sessions SET vehicle = ?, notes = CASE WHEN ? IS NULL THEN notes "
+               "ELSE COALESCE(notes || '; ', '') || ? END WHERE id = ?", (label, note, note, sid))
+    return label, how
+
+
+# ----------------------------------------------------------------------------
 # Poller
 # ----------------------------------------------------------------------------
+
+API_RETRY_S = 600       # while charging, ask the Fleet API again this often until it's sure
+API_MAX_TRIES = 6
+
 
 def run():
     db = open_db()
@@ -290,13 +395,61 @@ def run():
     last_ts = parse_iso(row["last_ts_utc"]) if row and row["last_ts_utc"] else None
     last_wh = row["last_session_wh"] if row else None
     counted = session_wh(row) if row else 0.0
+    api_done = bool(row and row["api_vehicle"])
     if sid:
         log(f"Resuming open session #{sid}")
 
     history = deque()           # (time, wh counted so far this session) for power readings
     was_connected = None        # unknown until the first successful poll
+    prev = None                 # last poll's readings, for spotting a car swap
     last_idle_store = 0.0
     unreachable = False
+    api_tries, api_next = 0, 0.0
+    charge_since = None         # when the contactor last closed (monotonic), for the API check
+
+    def ask_fleet_api(sid, charging, current):
+        """Record which of your Teslas is / isn't the car on this charger.
+        Returns True once the answer is settled."""
+        if not TESLA_API_ENABLED:
+            return True
+        try:
+            res = _tesla_check(charging, current)
+        except Exception as e:
+            log(f"Fleet API: {e}")
+            return False
+        if res is None:
+            return True                     # not set up
+        found, excluded, errors = res
+        if found:
+            db.execute("UPDATE sessions SET api_vehicle = ?, vehicle = ? WHERE id = ?",
+                       (found, found, sid))
+            log(f"Session #{sid} -> {found} (Fleet API)")
+            return True
+        if excluded:
+            old = db.execute("SELECT api_excluded FROM sessions WHERE id = ?",
+                             (sid,)).fetchone()[0]
+            names = sorted(set((old or "").split("|")) - {""} | set(excluded))
+            db.execute("UPDATE sessions SET api_excluded = ? WHERE id = ?",
+                       ("|".join(names), sid))
+        return charging and not errors
+
+    def finish(sid, end, swh, gap_ok, why=None):
+        note = None if gap_ok else "meter offline at unplug"
+        if why:
+            note = f"{note}; {why}" if note else why
+        db.execute(
+            "UPDATE sessions SET end_utc = ?, charger_session_wh = ?, lifetime_wh_end = ?, "
+            "notes = CASE WHEN ? IS NULL THEN notes ELSE COALESCE(notes || '; ', '') || ? END "
+            "WHERE id = ?",
+            (iso(end), swh, None if why else lifetime_wh(), note, note, sid),
+        )
+        row = db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        log(f"Session #{sid} ended{' (' + why + ')' if why else ''}: "
+            f"{session_wh(row) / 1000:.2f} kWh, est. ${row['cost_usd']:.2f}")
+        label, how = label_session(db, sid)
+        db.commit()
+        log(f"Session #{sid} -> {label}{' (' + how + ')' if how else ''}")
+        export_csv(db)
 
     while True:
         tick = time.monotonic()
@@ -317,11 +470,27 @@ def run():
         charging = bool(v.get("contactor_closed"))
         swh = num(v.get("session_energy_wh"))
         ss = num(v.get("session_s"))
+        amps = num(v.get("vehicle_current_a"))
+        cur = dict(connected=connected, ss=ss, uptime=num(v.get("uptime_s")))
         prev_ts = last_ts
+        if not charging:
+            charge_since = None
+        elif charge_since is None:
+            charge_since = time.monotonic()
+        swapped = sid is not None and is_swap(prev, cur)
+
+        if swapped:
+            # One car left and another arrived between two polls.
+            finish(sid, prev_ts or now, last_wh, True, "next car plugged in within one poll")
+            sid, counted = None, 0.0
+            history.clear()
 
         if connected and sid is None:
             # A session starts - or was already under way when the meter started.
-            if was_connected is False:
+            if swapped:
+                # The counter may still hold the last car's energy until charging starts.
+                start, pre, note = now - timedelta(seconds=ss or 0), 0.0, None
+            elif was_connected is False:
                 # We saw the plug-in. The counter may still show the previous
                 # session until charging begins, so don't count what's there now.
                 start, pre, note = now, 0.0, None
@@ -331,7 +500,7 @@ def run():
                 note = "meter started mid-session" if pre else None
             sid = db.execute(
                 "INSERT INTO sessions (start_utc, lifetime_wh_start, notes) VALUES (?, ?, ?)",
-                (iso(start), lifetime_wh(), note),
+                (iso(start), None if swapped else lifetime_wh(), note),
             ).lastrowid
             counted = 0.0
             history.clear()
@@ -340,14 +509,9 @@ def run():
                 counted = pre
             last_ts, last_wh = now, swh
             log(f"Session #{sid}: vehicle connected")
-            if TESLA_API_ENABLED:
-                try:
-                    vname = _tesla_identify_charging()
-                    if vname:
-                        db.execute("UPDATE sessions SET vehicle = ? WHERE id = ?", (vname, sid))
-                        log(f"Session #{sid} -> {vname}")
-                except Exception as e:
-                    log(f"Fleet API: {e}")
+            # At plug-in the API can only rule cars out; matching waits for steady charging.
+            ask_fleet_api(sid, False, None)
+            api_tries, api_done, api_next = 0, False, 0.0
 
         elif sid is not None:
             if swh is not None and last_wh is not None and last_ts is not None:
@@ -357,6 +521,13 @@ def run():
                     add_energy(db, sid, last_ts, now, delta)
                     counted += delta
             last_ts, last_wh = now, swh
+            # While it charges, the car is awake: ask the Fleet API until it's sure.
+            if charging and amps is not None and amps >= 10 and not api_done \
+                    and api_tries < API_MAX_TRIES and time.monotonic() >= api_next \
+                    and time.monotonic() - charge_since >= 120:
+                api_tries += 1
+                api_done = ask_fleet_api(sid, True, amps)
+                api_next = time.monotonic() + API_RETRY_S
 
         power_w = None
         if sid is not None:
@@ -379,7 +550,7 @@ def run():
                 "session_s, session_wh, current_a, grid_v, power_w, prox_v, pilot_high_v, "
                 "pilot_low_v) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (iso(now), int(connected), int(charging), v.get("evse_state"), ss, swh,
-                 num(v.get("vehicle_current_a")), num(v.get("grid_v")), power_w,
+                 amps, num(v.get("grid_v")), power_w,
                  num(v.get("prox_v")), num(v.get("pilot_high_v")), num(v.get("pilot_low_v"))),
             )
             if sid is None:
@@ -389,28 +560,116 @@ def run():
             # Unplugged. If the meter was offline at the time, use the last time we saw it.
             gap_ok = prev_ts is not None and (now - prev_ts).total_seconds() <= 3 * POLL_SECONDS
             end = now if gap_ok or prev_ts is None else prev_ts
-            db.execute(
-                "UPDATE sessions SET end_utc = ?, charger_session_wh = ?, lifetime_wh_end = ?, "
-                "notes = CASE WHEN ? THEN notes ELSE "
-                "COALESCE(notes || '; ', '') || 'meter offline at unplug' END WHERE id = ?",
-                (iso(end), swh, lifetime_wh(), int(gap_ok or prev_ts is None), sid),
-            )
-            db.commit()
-            row = db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
-            log(f"Session #{sid} ended: {session_wh(row) / 1000:.2f} kWh, "
-                f"est. ${row['cost_usd']:.2f}")
-            if not row["vehicle"]:
-                label = "(no charge)" if session_wh(row) < 50 else OTHER_EV_LABEL
-                db.execute("UPDATE sessions SET vehicle = ? WHERE id = ?", (label, sid))
-                db.commit()
-                log(f"Session #{sid} -> {label}")
-            export_csv(db)
+            finish(sid, end, swh, gap_ok or prev_ts is None)
             sid, last_ts, last_wh, counted = None, None, None, 0.0
             history.clear()
 
         db.commit()
         was_connected = connected
+        prev = cur
         time.sleep(max(0.5, POLL_SECONDS - (time.monotonic() - tick)))
+
+
+# ----------------------------------------------------------------------------
+# Maintenance: split sessions that hold two cars, and re-run identification
+# ----------------------------------------------------------------------------
+
+def _replay(samples, t_start):
+    """Energy by (season, period) from stored polls, the way run() counts it."""
+    total, parts, mx = 0.0, {}, 0.0
+    last_ts, last_wh = t_start, samples[0]["session_wh"] if samples else None
+    for s in samples[1:] if samples else []:
+        t, wh = parse_iso(s["ts_utc"]), s["session_wh"]
+        if wh is not None and last_wh is not None:
+            delta = wh - last_wh if wh >= last_wh else wh
+            if delta > 0:
+                for k, part in split_energy(last_ts, t, delta).items():
+                    parts[k] = parts.get(k, 0.0) + part
+                total += delta
+        last_ts, last_wh = t, wh
+        mx = max(mx, (s["power_w"] or 0) / 1000)
+    return total, parts, mx
+
+
+def split_swaps(db, apply=False):
+    """Find sessions where one car replaced another within one poll, and split them."""
+    found = 0
+    for row in db.execute("SELECT * FROM sessions ORDER BY id").fetchall():
+        smp = session_samples(db, row)
+        cuts = [i for i in range(1, len(smp))
+                if is_swap(dict(connected=smp[i - 1]["vehicle_connected"], ss=smp[i - 1]["session_s"]),
+                           dict(connected=smp[i]["vehicle_connected"], ss=smp[i]["session_s"]))]
+        if not cuts:
+            continue
+        found += 1
+        if row["notes"] and "meter started mid-session" in row["notes"]:
+            print(f"#{row['id']}: skipped (started mid-session, energy can't be replayed)")
+            continue
+        legs, edges = [], [0] + cuts + [len(smp)]
+        for a, b in zip(edges, edges[1:]):
+            leg = smp[a:b]
+            t0 = parse_iso(row["start_utc"]) if a == 0 else \
+                parse_iso(leg[0]["ts_utc"]) - timedelta(seconds=leg[0]["session_s"] or 0)
+            legs.append((t0, leg) + _replay(leg, parse_iso(leg[0]["ts_utc"]) if a else t0))
+        stored, replayed = session_wh(row), sum(l[2] for l in legs)
+        print(f"#{row['id']}: {len(legs)} cars; stored {stored / 1000:.2f} kWh, "
+              f"replayed {replayed / 1000:.2f} kWh")
+        for t0, leg, wh, _, _ in legs:
+            print(f"    from {local_str(iso(t0))}: {wh / 1000:.2f} kWh, "
+                  f"steady {steady_current(leg) or 0:.2f} A")
+        if abs(stored - replayed) > max(100, 0.01 * stored):
+            print("    not split: replayed energy doesn't match what was logged")
+            continue
+        if not apply:
+            continue
+        for n, (t0, leg, wh, parts, mx) in enumerate(legs):
+            cols = {f"wh_{p}": 0.0 for p in PERIODS}
+            cost = 0.0
+            for (season, period), part in parts.items():
+                cols[f"wh_{period}"] += part
+                cost += part / 1000 * RATES[season][period]
+            last = n == len(legs) - 1
+            vals = dict(cols, cost_usd=cost, max_kw=mx,
+                        end_utc=row["end_utc"] if last else leg[-1]["ts_utc"],
+                        charger_session_wh=row["charger_session_wh"] if last else leg[-1]["session_wh"],
+                        lifetime_wh_end=row["lifetime_wh_end"] if last else None,
+                        last_ts_utc=row["last_ts_utc"] if last else leg[-1]["ts_utc"],
+                        last_session_wh=row["last_session_wh"] if last else leg[-1]["session_wh"])
+            if n == 0:
+                sets = ", ".join(f"{k} = ?" for k in vals)
+                db.execute(f"UPDATE sessions SET {sets}, notes = COALESCE(notes || '; ', '') || ? "
+                           "WHERE id = ?", (*vals.values(), "next car plugged in within one poll",
+                                            row["id"]))
+            else:
+                vals.update(start_utc=iso(t0), notes=f"split from #{row['id']}")
+                cols_sql = ", ".join(vals)
+                new = db.execute(f"INSERT INTO sessions ({cols_sql}) VALUES "
+                                 f"({', '.join('?' * len(vals))})", tuple(vals.values())).lastrowid
+                print(f"    -> new session #{new}")
+        db.commit()
+    if not found:
+        print("No sessions with two cars found.")
+
+
+def relabel(db, apply=False):
+    """Re-run car identification on finished sessions."""
+    for row in db.execute("SELECT * FROM sessions WHERE end_utc IS NOT NULL ORDER BY start_utc"):
+        smp = session_samples(db, row)
+        label, how = identify(row, smp)
+        amps = steady_current(smp)
+        if row["vehicle"] and (how is None or amps is None):
+            label, how = row["vehicle"], None    # nothing new to judge by: keep the name
+        mark = "  " if label == row["vehicle"] else "->"
+        print(f"#{row['id']:<4}{local_str(row['start_utc'])}  "
+              f"{'' if amps is None else format(amps, '.2f') + ' A':>8}  "
+              f"{row['vehicle'] or '':<20}{mark} {label}{'  (' + how + ')' if how else ''}")
+        if apply and label != row["vehicle"]:
+            label_session(db, row["id"])
+    if apply:
+        db.commit()
+        export_csv(db)
+    else:
+        print("\nDry run: add --apply to save these labels.")
 
 
 # ----------------------------------------------------------------------------
@@ -545,22 +804,39 @@ def _tesla_get(path, cfg):
         return json.loads(r.read().decode()), cfg
 
 
-def _tesla_identify_charging():
-    """Return the display name of whichever Tesla is on a charger right now, or None."""
+def _tesla_check(twc_charging, twc_current):
+    """Ask the Fleet API which of your Teslas is on this charger.
+
+    Returns (found, excluded, errors) or None if the API isn't set up:
+      found     name of the Tesla charging at the same current as the charger
+                (only decided while the charger is delivering current)
+      excluded  Teslas that are definitely not the car on this charger
+      errors    how many cars didn't answer (asleep, offline)"""
     cfg = _tesla_load()
     if not cfg or not cfg.get("access_token"):
         return None
     data, cfg = _tesla_get("/api/1/vehicles", cfg)
+    found, excluded, errors = None, [], 0
     for v in data.get("response", []):
+        name = v.get("display_name") or v.get("vin")
         try:
             vd, cfg = _tesla_get(
                 f"/api/1/vehicles/{v['id']}/vehicle_data?endpoints=charge_state", cfg)
-            cs = vd.get("response", {}).get("charge_state", {})
-            if cs.get("charging_state") not in ("Disconnected", None, ""):
-                return v.get("display_name") or v.get("vin")
         except Exception:
-            pass   # car asleep or unreachable
-    return None
+            errors += 1     # asleep or unreachable: says nothing either way
+            continue
+        cs = vd.get("response", {}).get("charge_state", {})
+        state = cs.get("charging_state")
+        if state in ("Disconnected", None, ""):
+            excluded.append(name)
+        elif twc_charging:
+            car_a = num(cs.get("charger_actual_current"))
+            if state == "Charging" and car_a is not None and twc_current is not None \
+                    and abs(car_a - twc_current) <= 3 and not cs.get("fast_charger_present"):
+                found = found or name
+            else:
+                excluded.append(name)   # plugged in somewhere, but not drawing this current
+    return found, excluded, errors
 
 
 def cmd_auth():
@@ -795,6 +1071,10 @@ def main():
     rp.add_argument("month", nargs="?", help="YYYY-MM (default: this month)")
     sub.add_parser("export", help="rewrite sessions.csv")
     sub.add_parser("auth", help="set up Tesla Fleet API credentials (OAuth)")
+    for name, hlp in (("relabel", "re-identify the car on finished sessions"),
+                      ("split", "split sessions where one car replaced another between polls")):
+        sp_ = sub.add_parser(name, help=hlp)
+        sp_.add_argument("--apply", action="store_true", help="save changes (default: dry run)")
     sp = sub.add_parser("serve", help="serve the dashboard at http://localhost:4080/")
     sp.add_argument("--port", type=int, default=4080)
     sp.add_argument("--bind", default="0.0.0.0",
@@ -817,6 +1097,10 @@ def main():
         report(db, args.month)
     elif args.cmd == "export":
         print(export_csv(db))
+    elif args.cmd == "relabel":
+        relabel(db, args.apply)
+    elif args.cmd == "split":
+        split_swaps(db, args.apply)
     elif args.cmd == "auth":
         return cmd_auth()
     elif args.cmd == "serve":

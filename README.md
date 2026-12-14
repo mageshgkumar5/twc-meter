@@ -44,10 +44,34 @@ Wall Connector ──Wi-Fi /api/1/vitals──► twc_meter.py run ──► SQL
   time-of-use period and priced; unplugging closes the session. If the logger
   restarts mid-session it resumes from the charger's own session counter, so no
   energy is lost.
-- **Car identification** (optional): at plug-in, the logger lists the vehicles on
-  your Tesla account and checks each one's `charge_state`. The first that isn't
-  `Disconnected` names the session. Unclaimed sessions get `other_ev_label`, and
-  sessions under 50 Wh are marked `(no charge)`.
+- **Car identification** (optional), in this order:
+  1. **Your own Teslas, through the Fleet API.** Once a car has charged steadily
+     for two minutes, the logger asks the API which of your cars is charging at
+     the same current as the Wall Connector. It asks again every 10 minutes
+     until it gets an answer, because a sleeping car doesn't respond.
+  2. **Any other car, by its steady charging current.** When the charger offers
+     more than a car's onboard charger takes, each car settles at its own
+     current, and the cars differ by a few tenths of an amp. For example, three
+     cars on one 40 A Wall Connector over 20 sessions:
+
+     | Car | Steady current |
+     |---|---|
+     | Model Y | 39.5–39.6 A |
+     | Chevy Bolt (NACS adapter) | 40.0 A |
+     | Another Tesla | 40.6 A, tapering for 75–125 min at the end |
+
+     List the cars in `settings.json` under `cars`.
+  3. Anything left gets `other_ev_label`. Sessions under 50 Wh are marked
+     `(no charge)`.
+
+  If one car is unplugged and another plugged in between two polls, the
+  charger's session timer resets while the plug never reads as empty. The logger
+  watches for that and starts a new session.
+
+  The charger also reports `evse_state`, plug proximity voltage and pilot
+  voltages. These are logged but not used to identify cars: one Model Y
+  session used the same `evse_state` as the Bolt, and proximity voltage changed
+  partway through another.
 - **Dashboard** (`twc_meter.py serve`): a single page with summary cards,
   per-vehicle totals, a time-of-use donut, a monthly trend chart and a full
   session table. It can filter by month and vehicle, or show all time.
@@ -93,7 +117,9 @@ Edit `settings.json`:
 | `host` | Wall Connector IP from step 1 |
 | `poll_seconds` | Poll interval. Keep it at 30 or more; the charger's API can stop answering under heavy polling |
 | `timezone` | Your IANA timezone, e.g. `America/Los_Angeles` |
-| `other_ev_label` | Name for sessions no Tesla on your account claims |
+| `other_ev_label` | Name for sessions no car is recognized in |
+| `cars` | Optional list of `{"name": ..., "steady_a": ...}` cars to recognize by charging current (see below) |
+| `steady_tolerance_a` | How close a session's steady current must be to a car's `steady_a` (default 0.25 A) |
 | `tesla_app_domain` | Only for car identification (step 4) |
 
 Then check the connection:
@@ -135,7 +161,35 @@ left out.
    It registers your app, opens Tesla's own login page in your browser, and
    saves tokens to `tesla_config.json` (mode 600). Tokens refresh automatically.
 
-Without this step, every session is labeled with `other_ev_label`.
+Without this step, sessions are named only by charging current (below), or
+labeled with `other_ev_label`.
+
+### 4b. (Optional) Recognize cars by charging current
+
+Let each car charge once, then run:
+
+```bash
+python3 twc_meter.py relabel
+```
+
+It lists every session with its steady current. Note each car's value and add
+the cars to `settings.json`:
+
+```json
+"cars": [
+  {"name": "Model Y", "steady_a": 39.55},
+  {"name": "Chevy Bolt", "steady_a": 40.0}
+]
+```
+
+Run `python3 twc_meter.py relabel --apply` to rename past sessions, and
+`python3 twc_meter.py split --apply` to split old sessions where one car
+replaced another between polls (both commands are dry runs without `--apply`).
+
+This only works when the charger can supply more than a car takes. If a car
+limits its own current, for example a Tesla set to 32 A, it stops matching.
+Two cars whose values are closer together than `steady_tolerance_a` can't be
+told apart.
 
 ### 5. Run it as background services (macOS)
 
